@@ -1,0 +1,56 @@
+name: switch-rewrite
+
+# Manual-only Switch NRO/NSO build for the Rewrite+ port work.
+# Uses the same docker image + Makefile as the upstream release workflow,
+# but does not build the other platforms.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  image:
+    name: switch build image
+    uses: ./.github/workflows/switch-image.yml
+    permissions:
+      contents: read
+      packages: write
+
+  build:
+    name: switch (nro + nso)
+    needs: image
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      packages: read
+    container:
+      image: ${{ needs.image.outputs.image }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    env:
+      RUSTFLAGS: ""
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build NRO and NSO
+        run: |
+          set -euo pipefail
+          make -C platform/switch/runtime
+          mkdir -p dist/switch
+          cp platform/switch/runtime/siglus_switch.nro dist/switch/siglus_switch.nro
+          cp platform/switch/runtime/siglus_switch.nso dist/switch/siglus_switch.nso
+          sha256sum dist/switch/* | tee dist/switch/SHA256SUMS.txt
+
+      - name: Upload Switch artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: siglus-switch-rewrite
+          path: dist/switch/*
+          if-no-files-found: error
