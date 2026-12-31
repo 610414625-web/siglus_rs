@@ -1,8 +1,12 @@
 name: switch-rewrite
 
-# Manual-only Switch NRO/NSO build for the Rewrite+ port work.
+# Manual-only Switch NRO/NSO/NSP-kit build for the Rewrite+ port work.
 # Uses the same docker image + Makefile as the upstream release workflow,
 # but does not build the other platforms.
+# Artifact contents (dist/switch):
+#   siglus_switch.nro, siglus_switch.nso, control.nacp (from nacptool),
+#   romfs.tar (shaders/*.dksh), main.npdm (npdmtool, if available),
+#   devkitpro_tools.txt, SHA256SUMS.txt
 on:
   workflow_dispatch:
 
@@ -19,7 +23,7 @@ jobs:
       packages: write
 
   build:
-    name: switch (nro + nso)
+    name: switch (nro + nso + nsp kit)
     needs: image
     runs-on: ubuntu-22.04
     permissions:
@@ -39,13 +43,24 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Build NRO and NSO
+      - name: Build NRO, NSO and NSP packaging inputs
         run: |
           set -euo pipefail
           make -C platform/switch/runtime
           mkdir -p dist/switch
           cp platform/switch/runtime/siglus_switch.nro dist/switch/siglus_switch.nro
           cp platform/switch/runtime/siglus_switch.nso dist/switch/siglus_switch.nso
+          cp platform/switch/runtime/siglus_switch.nacp dist/switch/control.nacp
+          tar -C platform/switch/runtime -cf dist/switch/romfs.tar romfs
+          ls /opt/devkitpro/tools/bin > dist/switch/devkitpro_tools.txt || true
+          export PATH="$PATH:/opt/devkitpro/tools/bin"
+          if command -v npdmtool >/dev/null 2>&1; then
+            npdmtool platform/switch/npdm.json dist/switch/main.npdm
+            ls -l dist/switch/main.npdm
+          else
+            echo "npdmtool not found in PATH" > dist/switch/main.npdm.MISSING
+            find /opt/devkitpro -iname '*npdm*' >> dist/switch/main.npdm.MISSING 2>/dev/null || true
+          fi
           sha256sum dist/switch/* | tee dist/switch/SHA256SUMS.txt
 
       - name: Upload Switch artifacts
