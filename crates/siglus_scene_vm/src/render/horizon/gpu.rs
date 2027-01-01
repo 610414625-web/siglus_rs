@@ -317,20 +317,44 @@ fn reduce(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
     let (width, height) = (width as usize, height as usize);
     let (next_width, next_height) = ((width / 2).max(1), (height / 2).max(1));
     let mut out = vec![0u8; next_width * next_height * 4];
+    if width >= 2 && height >= 2 && width % 2 == 0 && height % 2 == 0 && rgba.len() >= width * height * 4 {
+        // Fast path for even dimensions (every level except the odd tail of a
+        // non-power-of-two texture): rows are contiguous and need no clamping.
+        for y in 0..next_height {
+            let row0 = &rgba[(y * 2) * width * 4..(y * 2 + 1) * width * 4];
+            let row1 = &rgba[(y * 2 + 1) * width * 4..(y * 2 + 2) * width * 4];
+            let dst = &mut out[y * next_width * 4..(y + 1) * next_width * 4];
+            for x in 0..next_width {
+                let i0 = x * 8;
+                let i1 = i0 + 4;
+                let o = x * 4;
+                for c in 0..4 {
+                    let sum = row0[i0 + c] as u32
+                        + row0[i1 + c] as u32
+                        + row1[i0 + c] as u32
+                        + row1[i1 + c] as u32;
+                    dst[o + c] = ((sum + 2) >> 2) as u8;
+                }
+            }
+        }
+        return out;
+    }
     for y in 0..next_height {
         let y0 = (y * 2).min(height - 1);
         let y1 = (y * 2 + 1).min(height - 1);
+        let row0 = &rgba[y0 * width * 4..(y0 + 1) * width * 4];
+        let row1 = &rgba[y1 * width * 4..(y1 + 1) * width * 4];
+        let dst = &mut out[y * next_width * 4..(y + 1) * next_width * 4];
         for x in 0..next_width {
-            let x0 = (x * 2).min(width - 1);
-            let x1 = (x * 2 + 1).min(width - 1);
-            let texels = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)];
-            let dst = (y * next_width + x) * 4;
-            for channel in 0..4 {
-                let sum: u32 = texels
-                    .iter()
-                    .map(|&(tx, ty)| rgba[(ty * width + tx) * 4 + channel] as u32)
-                    .sum();
-                out[dst + channel] = ((sum + 2) / 4) as u8;
+            let i0 = (x * 2).min(width - 1) * 4;
+            let i1 = (x * 2 + 1).min(width - 1) * 4;
+            let o = x * 4;
+            for c in 0..4 {
+                let sum = row0[i0 + c] as u32
+                    + row0[i1 + c] as u32
+                    + row1[i0 + c] as u32
+                    + row1[i1 + c] as u32;
+                dst[o + c] = ((sum + 2) >> 2) as u8;
             }
         }
     }

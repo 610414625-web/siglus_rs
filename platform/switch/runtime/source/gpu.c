@@ -73,6 +73,7 @@ static FrameSlot* current;
 static bool recording;
 static int display_slot = -1; /* acquired swapchain image this frame */
 static bool textures_dirty;     /* uploads or new descriptors since the last barrier */
+static uint64_t stat_upload_calls, stat_upload_bytes, stat_draws;
 static bool pass_skipped;      /* the display could not be acquired */
 static unsigned acquire_failures;
 
@@ -116,14 +117,23 @@ static void add_command_memory(void* user, DkCmdBuf cmdbuf, size_t min_size) {
     dkCmdBufAddMemory(cmdbuf, memory, 0, size);
 }
 
-/* Room in this frame's ring (CPU-written, GPU-read), or 0 when full. */
-static DkGpuAddr ring_alloc(uint32_t size, uint32_t alignment, void** cpu) {
+/* Room in this frame's ring (CPU-written, GPU-read), or 0 when full.
+ * The ring is CpuCached: callers must flush the written range with
+ * dkMemBlockFlushCpuCache before the GPU reads it (see ring_flush). */
+static DkGpuAddr ring_alloc(uint32_t size, uint32_t alignment, void** cpu,
+                            DkMemBlock* block, uint32_t* offset) {
     FrameSlot* slot = current;
     const uint32_t start = align_up(slot->ring_used, alignment);
     if (start + size > RingSize) return 0;
     slot->ring_used = start + size;
     *cpu = (uint8_t*) dkMemBlockGetCpuAddr(slot->ring) + start;
+    *block = slot->ring;
+    *offset = start;
     return dkMemBlockGetGpuAddr(slot->ring) + start;
+}
+
+static void ring_flush(DkMemBlock block, uint32_t offset, uint32_t size) {
+    dkMemBlockFlushCpuCache(block, offset, size);
 }
 
 /* Frees after the GPU is done with every frame that could use it: during
@@ -268,7 +278,7 @@ void siglus_gpu_init(void) {
         maker.userData = &slots[i];
         maker.cbAddMem = add_command_memory;
         slots[i].cmdbuf = dkCmdBufCreate(&maker);
-        slots[i].ring = make_memory(RingSize, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+        slots[i].ring = make_memory(RingSize, DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuCached);
     }
     siglus_switch_log_message("siglus_switch: gpu ready\n");
 }
@@ -280,6 +290,16 @@ void siglus_gpu_exit(void) {
     for (unsigned i = 0; i < FrameSlots; ++i) {
         if (slots[i].fence_pending) dkFenceWait(&slots[i].fence, 250 * 1000 * 1000LL);
     }
+}
+
+/* Per-window counters for the shell's log line; reading them resets them. */
+void siglus_gpu_take_window_stats(uint32_t* uploads, uint64_t* upload_kb, uint32_t* draws) {
+    if (uploads) *uploads = (uint32_t) stat_upload_calls;
+    if (upload_kb) *upload_kb = stat_upload_bytes >> 10;
+    if (draws) *draws = (uint32_t) stat_draws;
+    stat_upload_calls = 0;
+    stat_upload_bytes = 0;
+    stat_draws = 0;
 }
 
 uint32_t siglus_gpu_display_width(void) { return DisplayWidth; }
@@ -352,14 +372,23 @@ void siglus_gpu_texture_upload(int32_t id, uint32_t level, const uint8_t* rgba, 
     if (!recording || id < 0 || id >= MaxTextures || !textures[id].used) return;
     const uint32_t size = width * height * 4;
     void* cpu = NULL;
-    DkGpuAddr addr = ring_alloc(size, 256, &cpu);
+    DkMemBlock ring_block = NULL;
+    uint32_t ring_offset = 0;
+    DkGpuAddr addr = ring_alloc(size, 256, &cpu, &ring_block, &ring_offset);
     DkMemBlock temporary = NULL;
     if (addr == 0) {
-        temporary = make_memory(size, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+        temporary = make_memory(size, DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuCached);
         cpu = dkMemBlockGetCpuAddr(temporary);
         addr = dkMemBlockGetGpuAddr(temporary);
     }
     memcpy(cpu, rgba, size);
+    if (temporary != NULL) {
+        ring_flush(temporary, 0, size);
+    } else {
+        ring_flush(ring_block, ring_offset, size);
+    }
+    stat_upload_calls++;
+    stat_upload_bytes += size;
     DkImageView view;
     dkImageViewDefaults(&view, &textures[id].image);
     view.mipLevelOffset = (uint8_t) level;
@@ -568,7 +597,9 @@ void siglus_gpu_draw(const SiglusGpuDraw* d) {
     dkCmdBufBindVtxBufferState(cmdbuf, &buffer_state, 1);
     const uint32_t vertex_bytes = d->vertex_count * d->stride;
     void* cpu = NULL;
-    const DkGpuAddr vertices = ring_alloc(vertex_bytes, 16, &cpu);
+    DkMemBlock vertex_block = NULL;
+    uint32_t vertex_offset = 0;
+    const DkGpuAddr vertices = ring_alloc(vertex_bytes, 16, &cpu, &vertex_block, &vertex_offset);
     if (vertices == 0) {
         static bool logged;
         if (!logged) siglus_switch_log_message("siglus_switch: gpu frame ring full; draws skipped\n");
@@ -576,6 +607,8 @@ void siglus_gpu_draw(const SiglusGpuDraw* d) {
         return;
     }
     memcpy(cpu, d->vertices, vertex_bytes);
+    ring_flush(vertex_block, vertex_offset, vertex_bytes);
+    stat_draws++;
     dkCmdBufBindVtxBuffer(cmdbuf, 0, vertices, vertex_bytes);
 
     DkResHandle handles[SiglusGpuMaxTextureUnits];
@@ -592,9 +625,12 @@ void siglus_gpu_draw(const SiglusGpuDraw* d) {
             if (!uniforms[i].data || !uniforms[i].size) continue;
             const uint32_t size = align_up(uniforms[i].size, DK_UNIFORM_BUF_ALIGNMENT);
             void* dst = NULL;
-            const DkGpuAddr addr = ring_alloc(size, DK_UNIFORM_BUF_ALIGNMENT, &dst);
+            DkMemBlock uniform_block = NULL;
+            uint32_t uniform_offset = 0;
+            const DkGpuAddr addr = ring_alloc(size, DK_UNIFORM_BUF_ALIGNMENT, &dst, &uniform_block, &uniform_offset);
             if (addr == 0) return;
             memcpy(dst, uniforms[i].data, uniforms[i].size);
+            ring_flush(uniform_block, uniform_offset, size);
             dkCmdBufBindUniformBuffer(cmdbuf, stage == 0 ? DkStage_Vertex : DkStage_Fragment, i, addr, size);
         }
     }

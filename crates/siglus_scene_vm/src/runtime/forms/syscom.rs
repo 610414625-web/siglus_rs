@@ -4546,6 +4546,27 @@ fn font_exists(project_dir: &Path, name: &str) -> bool {
     if crate::text_render::font_name_matches_embedded_default(name) {
         return true;
     }
+    // The settings font list asks about every candidate name; scanning the
+    // SD-card font folders per call was measurable on the Switch (O7b).
+    static FONT_EXISTS_CACHE: std::sync::Mutex<Option<std::collections::HashMap<(PathBuf, String), bool>>> =
+        std::sync::Mutex::new(None);
+    let key = (project_dir.to_path_buf(), name.to_string());
+    if let Ok(guard) = FONT_EXISTS_CACHE.lock()
+        && let Some(cache) = guard.as_ref()
+        && let Some(&cached) = cache.get(&key)
+    {
+        return cached;
+    }
+    let exists = font_exists_scan(project_dir, name);
+    if let Ok(mut guard) = FONT_EXISTS_CACHE.lock() {
+        guard
+            .get_or_insert_with(std::collections::HashMap::new)
+            .insert(key, exists);
+    }
+    exists
+}
+
+fn font_exists_scan(project_dir: &Path, name: &str) -> bool {
 
     let name_lower = name.to_ascii_lowercase();
     for font_dir in [project_dir.join("font"), project_dir.join("fonts")] {

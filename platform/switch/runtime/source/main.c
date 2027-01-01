@@ -65,6 +65,7 @@ extern void siglus_switch_engine_move_pointer(void* host, int32_t x, int32_t y, 
 extern void siglus_switch_engine_touch(void* host, int32_t phase, double x, double y);
 extern void siglus_switch_engine_destroy(void* host);
 extern void siglus_switch_audio_render_i16(int16_t* dst, size_t frames);
+extern void siglus_gpu_take_window_stats(uint32_t* uploads, uint64_t* upload_kb, uint32_t* draws);
 
 /* A packaged game is self-contained: prefer its RomFS payload.  Keeping the
  * SD-card location as a fallback also preserves the small-NRO deployment
@@ -77,6 +78,14 @@ static const char* const SdmcGameRoot = "sdmc:/switch/siglus_rs/game";
 void siglus_switch_log_message(const char* message) {
     FILE* const file = fopen("sdmc:/switch/siglus_rs/siglus_switch.log", "ab");
     if (file == NULL) return;
+    /* Elapsed wall clock since boot, so log lines can be lined up with what
+     * happened on screen (frame bursts, long stalls, audio drops). */
+    const uint64_t tick = armGetSystemTick();
+    const uint64_t ms = tick / (armGetSystemTickFreq() / 1000ULL);
+    fprintf(file, "[%02llu:%02llu.%03llu] ",
+            (unsigned long long) (ms / 60000ULL),
+            (unsigned long long) ((ms / 1000ULL) % 60ULL),
+            (unsigned long long) (ms % 1000ULL));
     fputs(message, file);
     fclose(file);
 }
@@ -278,6 +287,10 @@ int main(void) {
     unsigned frame_count = 0;
     uint64_t period_start = armGetSystemTick();
     uint64_t last_input_tick = period_start;
+    /* Step-time statistics for the current 600-frame window (O6). */
+    uint64_t step_sum_ticks = 0;
+    uint64_t step_max_ticks = 0;
+    uint32_t slow_25 = 0, slow_50 = 0, slow_100 = 0;
     siglus_switch_log_message("siglus_switch: main-loop enter\n");
     while (appletMainLoop()) {
         padUpdate(&pad);
@@ -324,8 +337,18 @@ int main(void) {
             }
         }
         if (first_frame) siglus_switch_log_message("siglus_switch: first-frame step begin\n");
+        const uint64_t step_tick0 = armGetSystemTick();
         if (engine != NULL && siglus_switch_engine_step(engine, 16)) {
             break;
+        }
+        const uint64_t step_ticks = armGetSystemTick() - step_tick0;
+        step_sum_ticks += step_ticks;
+        if (step_ticks > step_max_ticks) step_max_ticks = step_ticks;
+        {
+            const double step_ms = 1000.0 * (double) step_ticks / (double) armGetSystemTickFreq();
+            if (step_ms > 25.0) slow_25++;
+            if (step_ms > 50.0) slow_50++;
+            if (step_ms > 100.0) slow_100++;
         }
         if (first_frame) siglus_switch_log_message("siglus_switch: first-frame step complete\n");
         /* The engine step rendered and presented the frame. */
@@ -333,11 +356,23 @@ int main(void) {
         first_frame = false;
         if (++frame_count % 600 == 0) {
             const uint64_t now = armGetSystemTick();
-            char message[96];
-            snprintf(message, sizeof(message), "siglus_switch: frame %u, %.1f fps\n", frame_count,
-                     600.0 * armGetSystemTickFreq() / (double) (now - period_start));
+            const double freq = (double) armGetSystemTickFreq();
+            uint32_t uploads = 0, draws = 0;
+            uint64_t upload_kb = 0;
+            siglus_gpu_take_window_stats(&uploads, &upload_kb, &draws);
+            char message[256];
+            snprintf(message, sizeof(message),
+                     "siglus_switch: frame %u, %.1f fps, step avg %.1f max %.1f ms, slow>25ms %u, >50ms %u, >100ms %u, uploads %u (%llu KB), draws %u\n",
+                     frame_count,
+                     600.0 * freq / (double) (now - period_start),
+                     1000.0 * (double) step_sum_ticks / (freq * 600.0),
+                     1000.0 * (double) step_max_ticks / freq,
+                     slow_25, slow_50, slow_100, uploads, (unsigned long long) upload_kb, draws);
             siglus_switch_log_message(message);
             period_start = now;
+            step_sum_ticks = 0;
+            step_max_ticks = 0;
+            slow_25 = slow_50 = slow_100 = 0;
         }
     }
 
